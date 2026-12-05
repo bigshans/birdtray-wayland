@@ -1,12 +1,10 @@
 #include <QTimer>
 #include <QGuiApplication>
-#include <QDir>
-#include <QFile>
-#include <QProcess>
 #include <QStringList>
 
 #include "birdtrayapp.h"
 #include "windowtools_x11.h"
+#include "kwinhelper.h"
 #include "settings.h"
 #include "utils.h"
 #include "log.h"
@@ -366,6 +364,15 @@ WindowTools_X11::WindowTools_X11()
     mHiddenStateCounter = 0;
     mProcessOnly = false;
 
+    mKwin = new KWinHelper( this );
+    mKwinMode = false;
+    mKwinStateInitialized = false;
+    mLastEmittedHidden = false;
+    mAutoHideScheduled = false;
+    mOptimisticHidden = -1;
+
+    connect( mKwin, &KWinHelper::windowsChanged, this, &WindowTools_X11::onKWinWindowsChanged );
+
     connect( &mWindowStateTimer, &QTimer::timeout, this, &WindowTools_X11::timerWindowState );
     mWindowStateTimer.setInterval( 250 );
     mWindowStateTimer.start();
@@ -377,9 +384,11 @@ WindowTools_X11::~WindowTools_X11()
 
 bool WindowTools_X11::lookup()
 {
+    // Once the KWin helper is in charge, it is the only source of truth.
+    if ( mKwinMode )
+        return mKwin->hasWindows();
+
     // Try X11 window detection only when an X11 display is available.
-    // On pure Wayland sessions x11_display() returns null and we skip straight
-    // to the process-based fallback below.
     if ( x11_appRootWindow() != None )
     {
         // If we already have a valid X11 window handle, done
@@ -402,28 +411,47 @@ bool WindowTools_X11::lookup()
         }
     }
 
-    // X11 search found nothing (or X11 unavailable on Wayland) — check if TB
-    // is running as a Wayland-native / Flatpak process.
-    mProcessOnly = isThunderbirdProcessRunning();
+    // No X11 window: on KDE Plasma the compositor knows about every window,
+    // including Wayland-native and XWayland ones, no matter who started them.
+    if ( ensureKWinHelper() )
+    {
+        mProcessOnly = false;
+        mKwin->waitForFirstReport();
+        return mKwin->hasWindows();
+    }
+
+    // Last resort: we can at least tell whether Thunderbird is running.
+    mProcessOnly = KWinHelper::isProcessRunning(
+            BirdtrayApp::get()->getSettings()->mThunderbirdProcessName.trimmed() );
     if ( mProcessOnly )
-        Log::debug("Thunderbird not found via X11 but process is running (Wayland-native mode)" );
+        Log::debug("Thunderbird not found via X11 but process is running (no KWin scripting)" );
 
     return mProcessOnly;
 }
 
 bool WindowTools_X11::show()
 {
-    // In Wayland-native (process-only) mode we can't manipulate the window via X11.
-    // Re-invoke the configured TB command line — Flatpak / D-Bus activation will raise
-    // the already-running instance instead of launching a second one.
+    if ( mKwinMode )
+    {
+        if ( !mKwin->hasWindows() )
+            mKwin->requestRefresh();
+
+        const QStringList windows = mKwin->uuids();
+        if ( windows.isEmpty() )
+            return false;
+
+        if ( !mKwin->showWindows( windows, mKwin->mainUuid() ) )
+            return false;
+
+        // Reflect the intent immediately; the compositor report confirms it.
+        mOptimisticHidden = 0;
+        return true;
+    }
+
     if ( mProcessOnly )
     {
-        // Un-minimize, restore to taskbar, and focus via KWin scripting
-        kwinScriptMinimize( false );
-
-        mHiddenStateCounter = 0;
-        emit onWindowShown();
-        return true;
+        Log::debug("Cannot show Thunderbird: no X11 window and KWin scripting unavailable" );
+        return false;
     }
 
     if ( !checkWindow() )
@@ -460,20 +488,30 @@ bool WindowTools_X11::show()
 
 bool WindowTools_X11::hide()
 {
-    if ( mProcessOnly )
+    if ( mKwinMode )
     {
-        if ( mHiddenStateCounter != 0 )
+        if ( !mKwin->hasWindows() )
+            mKwin->requestRefresh();
+
+        const QStringList windows = mKwin->uuids();
+        if ( windows.isEmpty() )
         {
-            Log::debug("Process-only mode: window already hidden (counter %d), ignored", mHiddenStateCounter );
+            Log::debug( "Cannot hide Thunderbird: no window reported by KWin" );
             return false;
         }
 
-        // Minimize the Wayland-native TB window via KWin D-Bus scripting
-        kwinScriptMinimize( true );
+        if ( !mKwin->hideWindows( windows ) )
+            return false;
 
-        mHiddenStateCounter = 2;
-        emit onWindowHidden();
+        // Reflect the intent immediately; the compositor report confirms it.
+        mOptimisticHidden = 1;
         return true;
+    }
+
+    if ( mProcessOnly )
+    {
+        Log::debug("Cannot hide Thunderbird: no X11 window and KWin scripting unavailable" );
+        return false;
     }
 
     if ( !checkWindow() )
@@ -500,6 +538,15 @@ bool WindowTools_X11::hide()
 
 bool WindowTools_X11::isHidden()
 {
+    if ( mKwinMode )
+    {
+        if ( mOptimisticHidden >= 0 )
+            return mOptimisticHidden == 1;
+        if ( !mKwin->hasWindows() )
+            return true;
+        return mKwin->allHidden();
+    }
+
     if ( mProcessOnly )
         return mHiddenStateCounter == 2;
 
@@ -508,6 +555,20 @@ bool WindowTools_X11::isHidden()
 
 bool WindowTools_X11::closeWindow()
 {
+    if ( mKwinMode )
+    {
+        const QStringList windows = mKwin->uuids();
+        if ( windows.isEmpty() )
+            return false;
+        return mKwin->closeWindows( windows );
+    }
+
+    if ( mProcessOnly )
+    {
+        Log::debug("Cannot close Thunderbird: no X11 window and KWin scripting unavailable" );
+        return false;
+    }
+
     if ( !checkWindow() )
         return false;
 
@@ -521,9 +582,29 @@ bool WindowTools_X11::closeWindow()
 
 bool WindowTools_X11::isValid()
 {
+    if ( mKwinMode )
+        return mKwin->hasWindows();
+
     if ( mWinId != None && isValidWindowId( x11_display(), mWinId ) )
         return true;
     return mProcessOnly;
+}
+
+bool WindowTools_X11::isApplicationRunning()
+{
+    if ( mKwinMode || mProcessOnly )
+    {
+        if ( mKwin->hasWindows() )
+            return true;
+        return KWinHelper::isProcessRunning(
+                BirdtrayApp::get()->getSettings()->mThunderbirdProcessName.trimmed() );
+    }
+
+    if ( mWinId != None && isValidWindowId( x11_display(), mWinId ) )
+        return true;
+
+    return KWinHelper::isProcessRunning(
+            BirdtrayApp::get()->getSettings()->mThunderbirdProcessName.trimmed() );
 }
 
 void WindowTools_X11::doHide()
@@ -561,6 +642,10 @@ void WindowTools_X11::doHide()
 
 void WindowTools_X11::timerWindowState()
 {
+    // On Wayland the KWin report drives the hide-on-minimize behaviour.
+    if ( mKwinMode )
+        return;
+
     if (mWinId == None || !BirdtrayApp::get()->getSettings()->mHideWhenMinimized) {
         return;
     }
@@ -598,6 +683,9 @@ Window WindowTools_X11::x11_appRootWindow()
 
 bool WindowTools_X11::checkWindow()
 {
+    if ( mKwinMode )
+        return mKwin->hasWindows();
+
     if ( !x11_display() )
         return false;
 
@@ -610,117 +698,76 @@ bool WindowTools_X11::checkWindow()
     return true;
 }
 
-void WindowTools_X11::kwinScriptMinimize( bool minimize )
+bool WindowTools_X11::ensureKWinHelper()
 {
-    // Write a one-shot KWin script to minimize/restore the TB window by caption.
-    // This is the only reliable way to control a Wayland-native window from outside
-    // the compositor on KDE Plasma.
-    const QString windowMatch = BirdtrayApp::get()->getSettings()->mThunderbirdWindowMatch.trimmed();
-    const QString searchStr   = windowMatch.isEmpty() ? QString("Thunderbird") : windowMatch;
-    const QString minimizeVal = minimize ? "true" : "false";
+    if ( mKwinMode )
+        return true;
 
-    // When hiding: minimize and remove from taskbar/pager.
-    // When showing: restore from taskbar, un-minimize, and activate (focus).
-    const QString script = minimize
-        ? QString(
-            "var w = workspace.windowList();\n"
-            "for (var i = 0; i < w.length; i++) {\n"
-            "    if (w[i].caption.indexOf(\"%1\") >= 0) {\n"
-            "        w[i].skipTaskbar = true;\n"
-            "        w[i].skipPager   = true;\n"
-            "        w[i].minimized   = true;\n"
-            "        break;\n"
-            "    }\n"
-            "}\n"
-          ).arg(QString(searchStr).replace("\"", "\\\""))
-        : QString(
-            "var w = workspace.windowList();\n"
-            "for (var i = 0; i < w.length; i++) {\n"
-            "    if (w[i].caption.indexOf(\"%1\") >= 0) {\n"
-            "        w[i].skipTaskbar = false;\n"
-            "        w[i].skipPager   = false;\n"
-            "        w[i].minimized   = false;\n"
-            "        workspace.activeWindow = w[i];\n"
-            "        break;\n"
-            "    }\n"
-            "}\n"
-          ).arg(QString(searchStr).replace("\"", "\\\""));
+    if ( !mKwin->start() )
+        return false;
 
-    const QString scriptPath = QDir::tempPath() + "/birdtray_kwin_minimize.js";
-    QFile f( scriptPath );
-    if ( !f.open( QIODevice::WriteOnly | QIODevice::Truncate ) )
-    {
-        Log::debug("kwinScriptMinimize: failed to write temp script" );
-        return;
-    }
-    f.write( script.toUtf8() );
-    f.close();
-
-    QProcess loadProc;
-    loadProc.start("qdbus6", {
-        "org.kde.KWin", "/Scripting",
-        "org.kde.kwin.Scripting.loadScript", scriptPath
-    });
-
-    if ( !loadProc.waitForFinished( 2000 ) )
-    {
-        Log::debug("kwinScriptMinimize: qdbus6 loadScript timed out" );
-        QFile::remove( scriptPath );
-        return;
-    }
-
-    bool ok;
-    int scriptId = loadProc.readAllStandardOutput().trimmed().toInt( &ok );
-    if ( !ok || scriptId <= 0 )
-    {
-        Log::debug("kwinScriptMinimize: loadScript returned invalid id (qdbus6 not available?)" );
-        QFile::remove( scriptPath );
-        return;
-    }
-
-    // Run async — don't block the GUI thread waiting for KWin to execute the script
-    QProcess::startDetached("qdbus6", {
-        "org.kde.KWin",
-        QString("/Scripting/Script%1").arg(scriptId),
-        "org.kde.kwin.Script.run"
-    });
-
-    // Temp file will be cleaned up after a short delay to ensure KWin has read it
-    QTimer::singleShot( 500, [scriptPath]() { QFile::remove( scriptPath ); } );
-    Log::debug("kwinScriptMinimize: minimize=%s via KWin script id %d", minimize ? "true" : "false", scriptId );
+    mKwinMode = true;
+    mHiddenStateCounter = 0;
+    Log::debug( "Using KWin scripting for Thunderbird window management" );
+    return true;
 }
 
-bool WindowTools_X11::isThunderbirdProcessRunning()
+void WindowTools_X11::onKWinWindowsChanged()
 {
-    const QString processName = BirdtrayApp::get()->getSettings()->mThunderbirdProcessName;
-    QDir procDir( "/proc" );
-    const QStringList entries = procDir.entryList( QDir::Dirs | QDir::NoDotAndDotDot );
+    if ( !mKwinMode )
+        return;
 
-    for ( const QString& entry : entries )
+    Log::debug( "KWin report: %d Thunderbird window(s), hidden: %s, user-minimized: %s",
+                static_cast<int>( mKwin->windows().size() ),
+                mKwin->allHidden() ? "yes" : "no",
+                mKwin->anyUserMinimized() ? "yes" : "no" );
+
+    const bool hidden = mKwin->allHidden();
+
+    // Only report state transitions; the first report just establishes the
+    // initial state without triggering the hide/show side effects.
+    if ( !mKwinStateInitialized )
     {
-        bool ok;
-        entry.toInt( &ok );
-        if ( !ok )
-            continue;
-
-        QFile cmdlineFile( QString("/proc/%1/cmdline").arg(entry) );
-        if ( !cmdlineFile.open( QIODevice::ReadOnly ) )
-            continue;
-
-        const QByteArray raw = cmdlineFile.readAll();
-        // cmdline args are NUL-separated. We scan all args, not just argv[0],
-        // because Flatpak Thunderbird runs inside bwrap — the actual
-        // "thunderbird" string may appear as a later argument or in the path
-        // of the in-container executable.
-        const QList<QByteArray> args = raw.split('\0');
-        for ( const QByteArray& arg : args )
-        {
-            if ( arg.isEmpty() )
-                continue;
-            if ( QString::fromLocal8Bit(arg).contains( processName, Qt::CaseInsensitive ) )
-                return true;
-        }
+        mKwinStateInitialized = true;
+        mLastEmittedHidden = hidden;
+    }
+    else if ( hidden != mLastEmittedHidden )
+    {
+        mLastEmittedHidden = hidden;
+        if ( hidden )
+            emit onWindowHidden();
+        else
+            emit onWindowShown();
     }
 
-    return false;
+    mOptimisticHidden = -1;
+
+    if ( BirdtrayApp::get()->getSettings()->mHideWhenMinimized
+         && mKwin->anyUserMinimized() && !mAutoHideScheduled )
+    {
+        mAutoHideScheduled = true;
+        // Let KWin settle before reacting, so that a minimise that is part of
+        // our own show/hide command does not trigger another round.
+        QTimer::singleShot( 300, this, &WindowTools_X11::checkAutoHide );
+    }
+}
+
+void WindowTools_X11::checkAutoHide()
+{
+    mAutoHideScheduled = false;
+
+    if ( !mKwinMode
+         || !BirdtrayApp::get()->getSettings()->mHideWhenMinimized
+         || !mKwin->anyUserMinimized() )
+    {
+        return;
+    }
+
+    const QStringList windows = mKwin->uuids();
+    if ( windows.isEmpty() )
+        return;
+
+    Log::debug( "Thunderbird minimized by the user, hiding it to the tray" );
+    if ( mKwin->hideWindows( windows ) )
+        mOptimisticHidden = 1;
 }

@@ -104,11 +104,41 @@ The following fixes were applied to enable full hide/show support on Wayland + F
 
 2. **`mProcessOnly` mode**: a new flag marks when Thunderbird was detected via `/proc` but not via X11. `isValid()`, `isHidden()`, `checkWindow()`, and `lookup()` all branch on this flag so the tray icon behaves correctly without a window handle.
 
-3. **KWin D-Bus scripting for hide/show** (`kwinScriptMinimize()`): on Wayland, window management is delegated to KWin via `qdbus6 org.kde.KWin`. A temporary JavaScript file is written to `/tmp`, loaded as a KWin script, and run asynchronously.
-   - **Hide**: sets `skipTaskbar = true`, `skipPager = true`, `minimized = true` — removes the window from the taskbar and panel pager.
-   - **Show**: sets `skipTaskbar = false`, `skipPager = false`, `minimized = false`, and assigns `workspace.activeWindow` to raise and focus the window.
+3. **KWin scripting bridge** (`src/kwinhelper.{h,cpp}`): on KDE Plasma the compositor is
+   the only component that knows about every window, including Wayland-native and
+   XWayland ones, no matter which process started Thunderbird. Birdtray therefore:
+   - loads one persistent KWin script that watches the window list and reports every
+     window (uuid, caption, class, pid, minimized/skipTaskbar/active) back to Birdtray
+     over D-Bus whenever something changes;
+   - registers the D-Bus service `com.ulduzsoft.Birdtray` (`/KWinHelper`) to receive
+     those reports;
+   - sends hide/show/close commands as tiny one-shot scripts addressed by window uuid,
+     loaded and unloaded again through `org.kde.kwin.Scripting` (no `qdbus6`
+     subprocesses, no polling, no leftover scripts).
 
-These changes are in effect when building from source on a Wayland session with KDE Plasma. The `qdbus6` binary must be available (provided by `qttools6` / `qt6-tools`). Email monitoring continues to work identically to the X11 path.
+   Hide sets `skipTaskbar = true`, `skipPager = true`, `minimized = true`; show reverses
+   them and activates the window; close calls `closeWindow()` on the window.
+
+   The reported window state is the single source of truth for `isHidden()`, the tray
+   menu and the "hide when minimized" setting, which now also works on Wayland.
+
+## Managing a Thunderbird that Birdtray did not start
+
+The window registry is independent of the process Birdtray launched, so an instance
+started from the application menu, a session restore or a Flatpak is managed exactly
+like a self-started one. Process presence (`/proc` scan) is tracked separately from
+window presence, so a Thunderbird that has no window but is still running is not
+mistaken for a quit one (and is not relaunched in a loop).
+
+Note: if Thunderbird/Betterbird itself is configured to minimise/close to *its own*
+tray (`mail.minimizeToTray`, `mail.closeToTray` in `prefs.js`), two tray managers will
+fight over the same window. When using Birdtray for show/hide, disable those
+Thunderbird preferences; otherwise Birdtray can only track the window, not control it.
+
+These changes are in effect when building from source on a Wayland session with KDE
+Plasma; `Qt6::DBus` is required. On X11 (and on non-KDE desktops without KWin
+scripting) the original X11 code path is used unchanged. Email monitoring continues to
+work identically to the X11 path.
 
 ## Submitting bugs and feature requests
 

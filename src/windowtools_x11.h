@@ -11,6 +11,8 @@
 #include <X11/Xlib-xcb.h>
 #include <X11/Xutil.h>
 
+class KWinHelper;
+
 class WindowTools_X11 : public WindowTools
 {
     Q_OBJECT
@@ -38,9 +40,16 @@ class WindowTools_X11 : public WindowTools
         // Return true if Thunderbird window is valid (hidden or shown)
         virtual bool    isValid();
 
+        // Return true if Thunderbird is running, even without a window
+        virtual bool    isApplicationRunning();
+
     private slots:
         void    doHide();
         void    timerWindowState();
+
+        // KWin (Wayland) mode
+        void    onKWinWindowsChanged();
+        void    checkAutoHide();
 
     private:
         Display *x11_display();
@@ -49,11 +58,8 @@ class WindowTools_X11 : public WindowTools
         // Makes sure our window ID is still valid, or reinitializes it
         bool    checkWindow();
 
-        // Scan /proc for a running Thunderbird process (fallback for Wayland-native TB)
-        bool    isThunderbirdProcessRunning();
-
-        // Minimize or un-minimize the TB window via KWin D-Bus scripting (Wayland)
-        void    kwinScriptMinimize( bool minimize );
+        // Makes sure the KWin helper is started; returns true if it is usable.
+        bool    ensureKWinHelper();
 
         // Our Window ID
         Window      mWinId;
@@ -67,8 +73,19 @@ class WindowTools_X11 : public WindowTools
         // State check timer
         QTimer      mWindowStateTimer;
 
-        // True when TB is detected via /proc but not via X11 (Wayland-native mode)
+        // True when TB is detected via /proc but not via X11 (Wayland-native mode
+        // without KWin scripting support)
         bool        mProcessOnly;
+
+        // KWin / Wayland window management
+        KWinHelper * mKwin;
+        bool        mKwinMode;
+        bool        mKwinStateInitialized;
+        bool        mLastEmittedHidden;
+        bool        mAutoHideScheduled;
+
+        // Optimistic hidden state while a KWin command is in flight (-1 = unknown)
+        int         mOptimisticHidden;
 };
 
 #endif // WINDOWTOOLS_X11_H

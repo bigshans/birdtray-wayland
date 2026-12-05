@@ -29,6 +29,10 @@ class WindowTools : public QObject
         // Return true if Thunderbird window is valid (hidden or shown)
         virtual bool    isValid() = 0;
 
+        // Return true if the Thunderbird application is running, even if it has
+        // no (visible) window. Defaults to the window being valid.
+        virtual bool    isApplicationRunning() { return isValid(); }
+
     signals:
         /**
          * Called when the Thunderbird window is hidden.

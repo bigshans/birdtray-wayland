@@ -366,8 +366,14 @@ void TrayIcon::updateState()
     {
         mThunderbirdWindowExists = mWinTools->lookup();
 
+        // Whether Thunderbird runs at all. It may well be running without a
+        // window, for example when it hid its own window to its own tray
+        // (Thunderbird/Betterbird close-to-tray). That must not be mistaken
+        // for "Thunderbird quit", or we would relaunch it in a loop.
+        const bool running = mWinTools->isApplicationRunning();
+
         // Is Thunderbird running?
-        if ( mThunderbirdWindowExists )
+        if ( running )
         {
             // If the window is found, we remember it
             if ( !mThunderbirdWindowExisted )
@@ -376,8 +382,8 @@ void TrayIcon::updateState()
             if ( !mMenuShowHideThunderbird->isEnabled() )
                 mMenuShowHideThunderbird->setEnabled( true );
 
-            // Hide the window if requested
-            if ( mThunderbirdWindowHide )
+            // Hide the window if requested (wait until the window exists)
+            if ( mThunderbirdWindowHide && mThunderbirdWindowExists )
             {
                 mThunderbirdWindowHide = false;
                 hideThunderbird();
@@ -496,6 +502,15 @@ void TrayIcon::actionActivate()
         return;
 
     Settings* settings = BirdtrayApp::get()->getSettings();
+
+    // Thunderbird is running but has no window: it hid itself (for example via
+    // its own close-to-tray). Activating the running instance is the only way
+    // to get that window back.
+    if ( mWinTools->isApplicationRunning() && !mWinTools->isValid() ) {
+        activateThunderbird();
+        return;
+    }
+
     if ( settings->startClosedThunderbird && !mWinTools->lookup() && mThunderbirdProcess == nullptr ) {
         startThunderbird();
         if (settings->hideWhenStartedManually) {
@@ -707,6 +722,27 @@ void TrayIcon::startThunderbird()
     mThunderbirdProcess->start(executable, args);
 }
 
+void TrayIcon::activateThunderbird()
+{
+    // Invokes the configured Thunderbird command line. A running Thunderbird
+    // treats this as an activation request and shows its existing window, so
+    // no second process is left behind. No process bookkeeping on purpose:
+    // this does not make us the owner of the Thunderbird process.
+    QString executable;
+    QStringList args;
+
+    if ( !BirdtrayApp::get()->getSettings()->getStartThunderbirdCmdline( executable, args ) )
+    {
+        Log::debug("activateThunderbird: no Thunderbird command-line configured" );
+        return;
+    }
+
+    Log::debug("Activating Thunderbird as '%s %s'",
+               qPrintable(executable), qPrintable(args.join(' ')));
+    if ( !QProcess::startDetached( executable, args ) )
+        Log::debug("Failed to activate Thunderbird");
+}
+
 void TrayIcon::tbProcessError(QProcess::ProcessError error)
 {
 #ifdef Q_OS_WIN
@@ -766,10 +802,9 @@ void TrayIcon::tbUpdaterProcessFinished(const ProcessHandle::ExitReason& exitRea
 #endif /* Q_OS_WIN */
 
 void TrayIcon::onQuit() {
-    if (mWinTools && mWinTools->isHidden()) {
-        mWinTools->show();
-    }
     if (BirdtrayApp::get()->getSettings()->mExitThunderbirdWhenQuit) {
+        // Closing works for any Thunderbird instance (also when it was not
+        // started by us) and does not require showing the window first.
         if (mWinTools) {
             mWinTools->closeWindow();
         }

@@ -87,6 +87,9 @@ class TrayIcon : public QSystemTrayIcon
         void    actionSystrayIconActivated( QSystemTrayIcon::ActivationReason reason );
 
         void    startThunderbird();
+
+        // Asks an already running Thunderbird to show its window
+        void    activateThunderbird();
         
         /**
          * Callback if Thunderbird fails to start.
