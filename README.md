@@ -116,7 +116,8 @@ The following fixes were applied to enable full hide/show support on Wayland + F
      loaded and unloaded again through `org.kde.kwin.Scripting` (no `qdbus6`
      subprocesses, no polling, no leftover scripts).
 
-   Hide sets `skipTaskbar = true`, `skipPager = true`, `minimized = true`; show reverses
+   Hide sets `skipTaskbar = true`, `skipPager = true`, `skipSwitcher = true` (Alt-Tab is
+   filtered by `skipSwitcher`, not `skipTaskbar`) and `minimized = true`; show reverses
    them and activates the window; close calls `closeWindow()` on the window.
 
    The reported window state is the single source of truth for `isHidden()`, the tray

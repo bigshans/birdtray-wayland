@@ -77,6 +77,7 @@ if (typeof __btInstalled === "undefined") {
             w.minimizedChanged.connect(__btReport);
             w.skipTaskbarChanged.connect(__btReport);
             w.skipPagerChanged.connect(__btReport);
+            w.skipSwitcherChanged.connect(__btReport);
             w.captionChanged.connect(__btReport);
             w.transientChanged.connect(__btReport);
             w.activeChanged.connect(__btReport);
@@ -146,6 +147,7 @@ QString buildCommandScript( const QString& action, const QStringList& uuids,
     {
         body = "        w.skipTaskbar = false;\n"
                "        w.skipPager = false;\n"
+               "        try { w.skipSwitcher = false; } catch (e) {}\n"
                "        w.minimized = false;\n"
                "        if (activateId === \"\" || id === activateId) activate = w;\n";
     }
@@ -155,8 +157,11 @@ QString buildCommandScript( const QString& action, const QStringList& uuids,
     }
     else
     {
+        // skipTaskbar alone does not remove the window from the Alt-Tab
+        // switcher: KWin filters that list by skipSwitcher.
         body = "        w.skipTaskbar = true;\n"
                "        w.skipPager = true;\n"
+               "        try { w.skipSwitcher = true; } catch (e) {}\n"
                "        w.minimized = true;\n";
     }
 
